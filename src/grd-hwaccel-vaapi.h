@@ -22,6 +22,7 @@
 
 #include <glib-object.h>
 #include <stdint.h>
+#include <va/va.h>
 
 #include "grd-types.h"
 
@@ -31,6 +32,10 @@ G_DECLARE_FINAL_TYPE (GrdHwAccelVaapi, grd_hwaccel_vaapi,
 
 GrdHwAccelVaapi *grd_hwaccel_vaapi_new (GrdVkDevice  *vk_device,
                                         GError      **error);
+
+VADisplay grd_hwaccel_vaapi_get_va_display (GrdHwAccelVaapi *hwaccel_vaapi);
+
+GRecMutex *grd_hwaccel_vaapi_get_mutex (GrdHwAccelVaapi *hwaccel_vaapi);
 
 GrdEncodeSession *grd_hwaccel_vaapi_create_encode_session (GrdHwAccelVaapi  *hwaccel_vaapi,
                                                            uint32_t          source_width,

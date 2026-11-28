@@ -39,11 +39,24 @@ struct _GrdHwAccelVaapi
 
   int drm_fd;
   VADisplay va_display;
+  GRecMutex va_mutex;
 
   gboolean supports_quality_level;
 };
 
 G_DEFINE_TYPE (GrdHwAccelVaapi, grd_hwaccel_vaapi, G_TYPE_OBJECT)
+
+VADisplay
+grd_hwaccel_vaapi_get_va_display (GrdHwAccelVaapi *hwaccel_vaapi)
+{
+  return hwaccel_vaapi->va_display;
+}
+
+GRecMutex *
+grd_hwaccel_vaapi_get_mutex (GrdHwAccelVaapi *hwaccel_vaapi)
+{
+  return &hwaccel_vaapi->va_mutex;
+}
 
 GrdEncodeSession *
 grd_hwaccel_vaapi_create_encode_session (GrdHwAccelVaapi  *hwaccel_vaapi,
@@ -54,6 +67,7 @@ grd_hwaccel_vaapi_create_encode_session (GrdHwAccelVaapi  *hwaccel_vaapi,
 {
   return (GrdEncodeSession *) grd_encode_session_vaapi_new (hwaccel_vaapi->vk_device,
                                                             hwaccel_vaapi->va_display,
+                                                            &hwaccel_vaapi->va_mutex,
                                                             hwaccel_vaapi->supports_quality_level,
                                                             source_width, source_height,
                                                             refresh_rate, error);
@@ -278,18 +292,55 @@ grd_hwaccel_vaapi_new (GrdVkDevice  *vk_device,
   int version_major = 0;
   int version_minor = 0;
 
-  g_assert (vk_device);
-
   hwaccel_vaapi = g_object_new (GRD_TYPE_HWACCEL_VAAPI, NULL);
   hwaccel_vaapi->vk_device = vk_device;
 
-  if (!initialize_vaapi (hwaccel_vaapi, &version_major, &version_minor,
-                         grd_vk_device_get_drm_render_node (vk_device),
-                         error))
-    return NULL;
+  if (vk_device)
+    {
+      if (!initialize_vaapi (hwaccel_vaapi, &version_major, &version_minor,
+                             grd_vk_device_get_drm_render_node (vk_device),
+                             error))
+        return NULL;
 
-  if (!check_device_capabilities (hwaccel_vaapi, error))
-    return NULL;
+      if (!check_device_capabilities (hwaccel_vaapi, error))
+        return NULL;
+    }
+  else
+    {
+      gboolean initialized = FALSE;
+      int64_t render_minor;
+
+      for (render_minor = 128; render_minor < 136; ++render_minor)
+        {
+          g_autofree char *render_node = NULL;
+          g_autoptr (GError) local_error = NULL;
+
+          render_node = g_strdup_printf ("/dev/dri/renderD%" PRIi64,
+                                         render_minor);
+          if (!g_file_test (render_node, G_FILE_TEST_EXISTS))
+            continue;
+
+          if (initialize_vaapi (hwaccel_vaapi, &version_major, &version_minor,
+                                render_minor, &local_error) &&
+              check_device_capabilities (hwaccel_vaapi, &local_error))
+            {
+              initialized = TRUE;
+              break;
+            }
+
+          g_debug ("[HWAccel.VAAPI] Render node %s unusable: %s",
+                   render_node, local_error ? local_error->message : "unknown");
+          g_clear_pointer (&hwaccel_vaapi->va_display, vaTerminate);
+          g_clear_fd (&hwaccel_vaapi->drm_fd, NULL);
+        }
+
+      if (!initialized)
+        {
+          g_set_error (error, G_IO_ERROR, G_IO_ERROR_FAILED,
+                       "No usable VAAPI DRM render node found");
+          return NULL;
+        }
+    }
 
   g_message ("[HWAccel.VAAPI] Successfully initialized VAAPI %i.%i with "
              "vendor: %s", version_major, version_minor,
@@ -305,6 +356,7 @@ grd_hwaccel_vaapi_dispose (GObject *object)
 
   g_clear_pointer (&hwaccel_vaapi->va_display, vaTerminate);
   g_clear_fd (&hwaccel_vaapi->drm_fd, NULL);
+  g_rec_mutex_clear (&hwaccel_vaapi->va_mutex);
 
   G_OBJECT_CLASS (grd_hwaccel_vaapi_parent_class)->dispose (object);
 }
@@ -312,6 +364,8 @@ grd_hwaccel_vaapi_dispose (GObject *object)
 static void
 grd_hwaccel_vaapi_init (GrdHwAccelVaapi *hwaccel_vaapi)
 {
+  hwaccel_vaapi->drm_fd = -1;
+  g_rec_mutex_init (&hwaccel_vaapi->va_mutex);
 }
 
 static void

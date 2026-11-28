@@ -175,21 +175,29 @@ maybe_initialize_hardware_acceleration (GrdRdpRenderer   *renderer,
 {
   g_autoptr (GError) error = NULL;
 
-  renderer->vk_device = grd_hwaccel_vulkan_acquire_device (hwaccel_vulkan,
-                                                           &error);
-  if (!renderer->vk_device)
+  if (hwaccel_vulkan)
     {
-      g_warning ("[RDP] Failed to acquire Vulkan device: %s",
-                 error->message);
-      return FALSE;
+      renderer->vk_device = grd_hwaccel_vulkan_acquire_device (hwaccel_vulkan,
+                                                               &error);
+      if (!renderer->vk_device)
+        {
+          g_warning ("[RDP] Failed to acquire Vulkan device: %s",
+                     error->message);
+          return FALSE;
+        }
     }
 
-  renderer->hwaccel_vaapi = grd_hwaccel_vaapi_new (renderer->vk_device,
-                                                   &error);
-  if (!renderer->hwaccel_vaapi)
+  if (!renderer->hwaccel_nvidia)
     {
-      g_message ("[RDP] Did not initialize VAAPI: %s", error->message);
-      g_clear_object (&renderer->vk_device);
+      g_autoptr (GError) va_error = NULL;
+
+      renderer->hwaccel_vaapi = grd_hwaccel_vaapi_new (renderer->vk_device,
+                                                       &va_error);
+      if (!renderer->hwaccel_vaapi)
+        {
+          g_message ("[RDP] Did not initialize VAAPI: %s", va_error->message);
+          g_clear_object (&renderer->vk_device);
+        }
     }
 
   return TRUE;
@@ -206,8 +214,7 @@ grd_rdp_renderer_start (GrdRdpRenderer         *renderer,
   renderer->graphics_pipeline = graphics_pipeline;
   renderer->rdp_context = rdp_context;
 
-  if (hwaccel_vulkan &&
-      !maybe_initialize_hardware_acceleration (renderer, hwaccel_vulkan))
+  if (!maybe_initialize_hardware_acceleration (renderer, hwaccel_vulkan))
     return FALSE;
 
   renderer->encoder_ca = grd_rdp_sw_encoder_ca_new (&error);

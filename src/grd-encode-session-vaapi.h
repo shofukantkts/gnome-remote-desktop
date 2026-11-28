@@ -30,6 +30,7 @@ G_DECLARE_FINAL_TYPE (GrdEncodeSessionVaapi, grd_encode_session_vaapi,
 
 GrdEncodeSessionVaapi *grd_encode_session_vaapi_new (GrdVkDevice  *vk_device,
                                                      VADisplay     va_display,
+                                                     GRecMutex    *va_mutex,
                                                      gboolean      supports_quality_level,
                                                      uint32_t      source_width,
                                                      uint32_t      source_height,

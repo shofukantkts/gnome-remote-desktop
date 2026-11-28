@@ -29,6 +29,7 @@
 #include "grd-bitstream.h"
 #include "grd-debug.h"
 #include "grd-image-view-nv12.h"
+#include "grd-image-view-vaapi.h"
 #include "grd-nal-writer.h"
 #include "grd-utils.h"
 #include "grd-vk-image.h"
@@ -88,6 +89,8 @@ typedef struct
 
   VASurfaceID src_surface;
   VABufferID bitstream_buffer;
+  uint8_t *merged_bitstream;
+  gboolean is_idr;
 
   GrdAVCFrameInfo *avc_frame_info;
 
@@ -110,6 +113,7 @@ struct _GrdEncodeSessionVaapi
 
   GrdVkDevice *vk_device;
   VADisplay va_display;
+  GRecMutex *va_mutex;
 
   gboolean supports_quality_level;
   gboolean debug_va_times;
@@ -121,6 +125,15 @@ struct _GrdEncodeSessionVaapi
   uint32_t surface_height;
   uint32_t refresh_rate;
   uint8_t level_idc;
+
+  int current_qp;
+  uint8_t min_qp;
+  uint8_t max_qp;
+  uint8_t last_encoded_qp;
+  gboolean fixed_qp;
+  uint64_t target_bitrate_bps;
+  int64_t last_bitstream_time_us;
+  double avg_bitrate_bps;
 
   gboolean pending_idr_frame;
 
@@ -139,6 +152,22 @@ struct _GrdEncodeSessionVaapi
   GMutex bitstreams_mutex;
   GHashTable *bitstreams;
 };
+
+#define GRD_VAAPI_INITIAL_QP 26
+
+static inline void
+va_mutex_lock (GrdEncodeSessionVaapi *encode_session_vaapi)
+{
+  if (encode_session_vaapi->va_mutex)
+    g_rec_mutex_lock (encode_session_vaapi->va_mutex);
+}
+
+static inline void
+va_mutex_unlock (GrdEncodeSessionVaapi *encode_session_vaapi)
+{
+  if (encode_session_vaapi->va_mutex)
+    g_rec_mutex_unlock (encode_session_vaapi->va_mutex);
+}
 
 G_DEFINE_TYPE (GrdEncodeSessionVaapi, grd_encode_session_vaapi,
                GRD_TYPE_ENCODE_SESSION)
@@ -173,11 +202,13 @@ vaapi_picture_new (GrdEncodeSessionVaapi  *encode_session_vaapi,
   picture->frame_num = frame_num;
   picture->is_idr = is_idr;
 
+  va_mutex_lock (encode_session_vaapi);
   va_status = vaCreateSurfaces (encode_session_vaapi->va_display,
                                 VA_RT_FORMAT_YUV420,
                                 surface_width, surface_height,
                                 &picture->va_surface, 1,
                                 NULL, 0);
+  va_mutex_unlock (encode_session_vaapi);
   if (va_status != VA_STATUS_SUCCESS)
     {
       g_set_error (error, G_IO_ERROR, G_IO_ERROR_FAILED,
@@ -197,7 +228,11 @@ vaapi_picture_free (VAAPIPicture *picture)
   VADisplay va_display = encode_session_vaapi->va_display;
 
   if (picture->va_surface != VA_INVALID_SURFACE)
-    vaDestroySurfaces (va_display, &picture->va_surface, 1);
+    {
+      va_mutex_lock (encode_session_vaapi);
+      vaDestroySurfaces (va_display, &picture->va_surface, 1);
+      va_mutex_unlock (encode_session_vaapi);
+    }
 
   g_free (picture);
 }
@@ -242,6 +277,7 @@ h264_frame_free (H264Frame *h264_frame)
   VADisplay va_display = encode_session_vaapi->va_display;
   GList *l;
 
+  va_mutex_lock (encode_session_vaapi);
   for (l = h264_frame->misc_buffers; l; l = l->next)
     vaDestroyBuffer (va_display, GPOINTER_TO_UINT (l->data));
   g_clear_pointer (&h264_frame->misc_buffers, g_list_free);
@@ -258,7 +294,9 @@ h264_frame_free (H264Frame *h264_frame)
     vaDestroyBuffer (va_display, h264_frame->picture_buffer);
   if (h264_frame->sequence_buffer != VA_INVALID_ID)
     vaDestroyBuffer (va_display, h264_frame->sequence_buffer);
+  va_mutex_unlock (encode_session_vaapi);
 
+  g_clear_pointer (&h264_frame->merged_bitstream, g_free);
   g_clear_pointer (&h264_frame->avc_frame_info, g_free);
   g_clear_pointer (&h264_frame->reconstructed_picture, vaapi_picture_free);
 
@@ -347,14 +385,20 @@ nv12_vkva_surface_new (GrdEncodeSessionVaapi  *encode_session_vaapi,
   surface_attributes[1].type = VASurfaceAttribUsageHint;
   surface_attributes[1].flags = VA_SURFACE_ATTRIB_SETTABLE;
   surface_attributes[1].value.type = VAGenericValueTypeInteger;
-  surface_attributes[1].value.value.i = VA_SURFACE_ATTRIB_USAGE_HINT_EXPORT;
+  surface_attributes[1].value.value.i =
+    encode_session_vaapi->vk_device
+      ? VA_SURFACE_ATTRIB_USAGE_HINT_EXPORT
+      : (VA_SURFACE_ATTRIB_USAGE_HINT_VPP_WRITE |
+         VA_SURFACE_ATTRIB_USAGE_HINT_ENCODER);
 
+  va_mutex_lock (encode_session_vaapi);
   va_status = vaCreateSurfaces (encode_session_vaapi->va_display,
                                 VA_RT_FORMAT_YUV420,
                                 surface_width, surface_height,
                                 &vkva_surface->va_surface, 1,
                                 surface_attributes,
                                 G_N_ELEMENTS (surface_attributes));
+  va_mutex_unlock (encode_session_vaapi);
   if (va_status != VA_STATUS_SUCCESS)
     {
       g_set_error (error, G_IO_ERROR, G_IO_ERROR_FAILED,
@@ -362,6 +406,16 @@ nv12_vkva_surface_new (GrdEncodeSessionVaapi  *encode_session_vaapi,
       return NULL;
     }
   g_assert (vkva_surface->va_surface != VA_INVALID_SURFACE);
+
+  if (!encode_session_vaapi->vk_device)
+    {
+      GrdImageViewVaapi *image_view_vaapi;
+
+      image_view_vaapi = grd_image_view_vaapi_new (vkva_surface->va_surface);
+      vkva_surface->image_view = GRD_IMAGE_VIEW (image_view_vaapi);
+
+      return g_steal_pointer (&vkva_surface);
+    }
 
   va_status = vaExportSurfaceHandle (encode_session_vaapi->va_display,
                                      vkva_surface->va_surface,
@@ -446,7 +500,11 @@ nv12_vkva_surface_free (NV12VkVASurface *vkva_surface)
   g_clear_fd (&vkva_surface->fds[0], NULL);
 
   if (vkva_surface->va_surface != VA_INVALID_SURFACE)
-    vaDestroySurfaces (va_display, &vkva_surface->va_surface, 1);
+    {
+      va_mutex_lock (encode_session_vaapi);
+      vaDestroySurfaces (va_display, &vkva_surface->va_surface, 1);
+      va_mutex_unlock (encode_session_vaapi);
+    }
 
   g_free (vkva_surface);
 }
@@ -861,7 +919,7 @@ fill_avc_picture (GrdEncodeSessionVaapi           *encode_session_vaapi,
   picture_param->last_picture = 0;
 
   picture_param->frame_num = picture->frame_num;
-  picture_param->pic_init_qp = 22;
+  picture_param->pic_init_qp = GRD_VAAPI_INITIAL_QP;
   picture_param->num_ref_idx_l0_active_minus1 = 0;
   picture_param->num_ref_idx_l1_active_minus1 = 0;
 
@@ -967,7 +1025,9 @@ fill_avc_slice (GrdEncodeSessionVaapi         *encode_session_vaapi,
       slice_param->RefPicList1[i].flags = VA_PICTURE_H264_INVALID;
     }
 
-  slice_param->slice_qp_delta = 0;
+  slice_param->slice_qp_delta =
+    (int32_t) encode_session_vaapi->last_encoded_qp -
+    (int32_t) encode_session_vaapi->picture_param.pic_init_qp;
 }
 
 static gboolean
@@ -1148,24 +1208,25 @@ prepare_avc_frame_info (GrdEncodeSessionVaapi *encode_session_vaapi,
                         H264Frame             *h264_frame)
 {
   VAAPIPicture *picture = h264_frame->reconstructed_picture;
-  VAEncPictureParameterBufferH264 *picture_param =
-    &encode_session_vaapi->picture_param;
 
   h264_frame->avc_frame_info =
     grd_avc_frame_info_new (picture->is_idr ? GRD_AVC_FRAME_TYPE_I
                                             : GRD_AVC_FRAME_TYPE_P,
-                            picture_param->pic_init_qp,
+                            encode_session_vaapi->last_encoded_qp,
                             100);
 }
 
 static H264Frame *
-encode_frame (GrdEncodeSessionVaapi  *encode_session_vaapi,
-              VASurfaceID             src_surface,
-              GError                **error)
+encode_frame_locked (GrdEncodeSessionVaapi  *encode_session_vaapi,
+                     VASurfaceID             src_surface,
+                     GError                **error)
 {
   g_autoptr (H264Frame) h264_frame = NULL;
   g_autofree VABufferID *va_buffers = NULL;
   uint32_t n_buffers = 0;
+
+  encode_session_vaapi->last_encoded_qp =
+    (uint8_t) g_atomic_int_get (&encode_session_vaapi->current_qp);
 
   h264_frame = h264_frame_new (encode_session_vaapi, error);
   if (!h264_frame)
@@ -1195,12 +1256,27 @@ encode_frame (GrdEncodeSessionVaapi  *encode_session_vaapi,
     return NULL;
 
   h264_frame->src_surface = src_surface;
+  h264_frame->is_idr = encode_session_vaapi->pending_idr_frame;
   prepare_avc_frame_info (encode_session_vaapi, h264_frame);
 
   if (encode_session_vaapi->debug_va_times)
     h264_frame->timestamps[1] = g_get_monotonic_time ();
 
   return g_steal_pointer (&h264_frame);
+}
+
+static H264Frame *
+encode_frame (GrdEncodeSessionVaapi  *encode_session_vaapi,
+              VASurfaceID             src_surface,
+              GError                **error)
+{
+  H264Frame *h264_frame;
+
+  va_mutex_lock (encode_session_vaapi);
+  h264_frame = encode_frame_locked (encode_session_vaapi, src_surface, error);
+  va_mutex_unlock (encode_session_vaapi);
+
+  return h264_frame;
 }
 
 static void
@@ -1259,17 +1335,70 @@ grd_encode_session_vaapi_encode_frame (GrdEncodeSession  *encode_session,
   return TRUE;
 }
 
+static void
+update_adaptive_qp (GrdEncodeSessionVaapi *encode_session_vaapi,
+                    uint32_t               encoded_bytes)
+{
+  int64_t now_us;
+  int64_t dt_us;
+  int qp;
+
+  if (encode_session_vaapi->fixed_qp)
+    return;
+
+  now_us = g_get_monotonic_time ();
+  dt_us = encode_session_vaapi->last_bitstream_time_us
+            ? (now_us - encode_session_vaapi->last_bitstream_time_us)
+            : 0;
+  encode_session_vaapi->last_bitstream_time_us = now_us;
+
+  qp = g_atomic_int_get (&encode_session_vaapi->current_qp);
+
+  if (dt_us <= 0 || dt_us > 500000)
+    {
+      encode_session_vaapi->avg_bitrate_bps = 0.0;
+      qp = CLAMP (25, encode_session_vaapi->min_qp,
+                  encode_session_vaapi->max_qp);
+      g_atomic_int_set (&encode_session_vaapi->current_qp, qp);
+      return;
+    }
+
+  {
+    double clamped_dt = (double) MAX (dt_us, 8000);
+    double inst_bps = (double) encoded_bytes * 8.0 * G_USEC_PER_SEC / clamped_dt;
+    double target = (double) encode_session_vaapi->target_bitrate_bps;
+
+    if (encode_session_vaapi->avg_bitrate_bps <= 0.0)
+      encode_session_vaapi->avg_bitrate_bps = inst_bps;
+    else
+      encode_session_vaapi->avg_bitrate_bps =
+        encode_session_vaapi->avg_bitrate_bps * 0.70 + inst_bps * 0.30;
+
+    if (encode_session_vaapi->avg_bitrate_bps > target * 1.35)
+      qp = MIN ((int) encode_session_vaapi->max_qp, qp + 2);
+    else if (encode_session_vaapi->avg_bitrate_bps > target * 1.05)
+      qp = MIN ((int) encode_session_vaapi->max_qp, qp + 1);
+    else if (encode_session_vaapi->avg_bitrate_bps < target * 0.70)
+      qp = MAX ((int) encode_session_vaapi->min_qp, qp - 1);
+  }
+
+  g_atomic_int_set (&encode_session_vaapi->current_qp, qp);
+}
+
 static gboolean
 get_bitstream (GrdEncodeSessionVaapi  *encode_session_vaapi,
-               VABufferID              output_buf,
+               H264Frame              *h264_frame,
                GrdBitstream          **bitstream,
                GError                **error)
 {
   VACodedBufferSegment *va_segment = NULL;
+  VACodedBufferSegment *seg;
+  uint32_t total_size = 0;
+  uint32_t n_segs = 0;
   VAStatus va_status;
 
   va_status = vaMapBuffer (encode_session_vaapi->va_display,
-                           output_buf,
+                           h264_frame->bitstream_buffer,
                            (void **) &va_segment);
   if (va_status != VA_STATUS_SUCCESS)
     {
@@ -1279,7 +1408,53 @@ get_bitstream (GrdEncodeSessionVaapi  *encode_session_vaapi,
     }
   g_assert (va_segment);
 
-  *bitstream = grd_bitstream_new (va_segment->buf, va_segment->size);
+  for (seg = va_segment; seg; seg = seg->next)
+    {
+      total_size += seg->size;
+      ++n_segs;
+    }
+
+  if (h264_frame->is_idr)
+    {
+      uint32_t idx = 0;
+
+      g_message ("[HWAccel.VAAPI] IDR coded buffer: %u segments, %u total bytes",
+                 n_segs, total_size);
+      for (seg = va_segment; seg; seg = seg->next, ++idx)
+        {
+          const uint8_t *b = seg->buf;
+
+          g_message ("[HWAccel.VAAPI]   seg %u: size=%u status=0x%x head=%02x %02x %02x %02x %02x",
+                     idx, seg->size, seg->status,
+                     seg->size > 0 ? b[0] : 0, seg->size > 1 ? b[1] : 0,
+                     seg->size > 2 ? b[2] : 0, seg->size > 3 ? b[3] : 0,
+                     seg->size > 4 ? b[4] : 0);
+        }
+    }
+
+  update_adaptive_qp (encode_session_vaapi, total_size);
+
+  if (!va_segment->next)
+    {
+      *bitstream = grd_bitstream_new (va_segment->buf, va_segment->size);
+    }
+  else
+    {
+      uint32_t offset = 0;
+
+      g_clear_pointer (&h264_frame->merged_bitstream, g_free);
+      h264_frame->merged_bitstream = g_malloc (total_size);
+      for (seg = va_segment; seg; seg = seg->next)
+        {
+          if (seg->size > 0)
+            {
+              memcpy (h264_frame->merged_bitstream + offset,
+                      seg->buf, seg->size);
+              offset += seg->size;
+            }
+        }
+      *bitstream = grd_bitstream_new (h264_frame->merged_bitstream, total_size);
+    }
 
   return TRUE;
 }
@@ -1293,10 +1468,12 @@ finish_frame_encoding (GrdEncodeSessionVaapi  *encode_session_vaapi,
   int64_t *timestamps = h264_frame->timestamps;
   VAStatus va_status;
 
+  va_mutex_lock (encode_session_vaapi);
   va_status = vaSyncSurface (encode_session_vaapi->va_display,
                              h264_frame->src_surface);
   if (va_status != VA_STATUS_SUCCESS)
     {
+      va_mutex_unlock (encode_session_vaapi);
       g_set_error (error, G_IO_ERROR, G_IO_ERROR_FAILED,
                    "Failed to sync surface: %s", vaErrorStr (va_status));
       return FALSE;
@@ -1305,9 +1482,13 @@ finish_frame_encoding (GrdEncodeSessionVaapi  *encode_session_vaapi,
   if (encode_session_vaapi->debug_va_times)
     timestamps[2] = g_get_monotonic_time ();
 
-  if (!get_bitstream (encode_session_vaapi, h264_frame->bitstream_buffer,
+  if (!get_bitstream (encode_session_vaapi, h264_frame,
                       bitstream, error))
-    return FALSE;
+    {
+      va_mutex_unlock (encode_session_vaapi);
+      return FALSE;
+    }
+  va_mutex_unlock (encode_session_vaapi);
 
   grd_bitstream_set_avc_frame_info (*bitstream,
                                     g_steal_pointer (&h264_frame->avc_frame_info));
@@ -1375,8 +1556,10 @@ grd_encode_session_vaapi_unlock_bitstream (GrdEncodeSession  *encode_session,
   g_clear_pointer (&locker, g_mutex_locker_free);
   g_assert (h264_frame);
 
+  va_mutex_lock (encode_session_vaapi);
   va_status = vaUnmapBuffer (encode_session_vaapi->va_display,
                              h264_frame->bitstream_buffer);
+  va_mutex_unlock (encode_session_vaapi);
   if (va_status != VA_STATUS_SUCCESS)
     {
       g_set_error (error, G_IO_ERROR, G_IO_ERROR_FAILED,
@@ -1679,6 +1862,7 @@ create_avc420_encode_session (GrdEncodeSessionVaapi  *encode_session_vaapi,
 GrdEncodeSessionVaapi *
 grd_encode_session_vaapi_new (GrdVkDevice  *vk_device,
                               VADisplay     va_display,
+                              GRecMutex    *va_mutex,
                               gboolean      supports_quality_level,
                               uint32_t      source_width,
                               uint32_t      source_height,
@@ -1686,18 +1870,51 @@ grd_encode_session_vaapi_new (GrdVkDevice  *vk_device,
                               GError      **error)
 {
   g_autoptr (GrdEncodeSessionVaapi) encode_session_vaapi = NULL;
+  const char *env_bitrate;
+  const char *env_qp;
   uint8_t level_idc;
+  gboolean success;
 
   encode_session_vaapi = g_object_new (GRD_TYPE_ENCODE_SESSION_VAAPI, NULL);
   encode_session_vaapi->vk_device = vk_device;
   encode_session_vaapi->va_display = va_display;
+  encode_session_vaapi->va_mutex = va_mutex;
   encode_session_vaapi->supports_quality_level = supports_quality_level;
+
+  encode_session_vaapi->min_qp = 24;
+  encode_session_vaapi->max_qp = 38;
+  encode_session_vaapi->current_qp = GRD_VAAPI_INITIAL_QP;
+  encode_session_vaapi->target_bitrate_bps = 12000000;
+
+  env_bitrate = g_getenv ("GRD_VAAPI_BITRATE_KBPS");
+  if (env_bitrate)
+    {
+      uint64_t kbps = g_ascii_strtoull (env_bitrate, NULL, 10);
+
+      if (kbps >= 1000 && kbps <= 100000)
+        encode_session_vaapi->target_bitrate_bps = kbps * 1000;
+    }
+
+  env_qp = g_getenv ("GRD_VAAPI_QP");
+  if (env_qp)
+    {
+      uint64_t qp = g_ascii_strtoull (env_qp, NULL, 10);
+
+      if (qp >= 18 && qp <= 42)
+        {
+          encode_session_vaapi->fixed_qp = TRUE;
+          encode_session_vaapi->current_qp = (int) qp;
+        }
+    }
 
   encode_session_vaapi->surface_width = grd_get_aligned_size (source_width, 16);
   encode_session_vaapi->surface_height = grd_get_aligned_size (source_height, 16);
   encode_session_vaapi->refresh_rate = refresh_rate;
 
-  if (!create_avc420_encode_session (encode_session_vaapi, error))
+  va_mutex_lock (encode_session_vaapi);
+  success = create_avc420_encode_session (encode_session_vaapi, error);
+  va_mutex_unlock (encode_session_vaapi);
+  if (!success)
     return NULL;
 
   level_idc = encode_session_vaapi->level_idc;
@@ -1722,10 +1939,12 @@ grd_encode_session_vaapi_dispose (GObject *object)
 
   g_clear_object (&encode_session_vaapi->nal_writer);
 
+  va_mutex_lock (encode_session_vaapi);
   if (encode_session_vaapi->va_context != VA_INVALID_ID)
     vaDestroyContext (va_display, encode_session_vaapi->va_context);
   if (encode_session_vaapi->va_config != VA_INVALID_ID)
     vaDestroyConfig (va_display, encode_session_vaapi->va_config);
+  va_mutex_unlock (encode_session_vaapi);
 
   G_OBJECT_CLASS (grd_encode_session_vaapi_parent_class)->dispose (object);
 }

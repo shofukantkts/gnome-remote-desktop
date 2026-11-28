@@ -41,6 +41,7 @@
 #include "grd-rdp-view-creator-avc.h"
 #include "grd-rdp-view-creator-gen-gl.h"
 #include "grd-rdp-view-creator-gen-sw.h"
+#include "grd-rdp-view-creator-vaapi.h"
 #include "grd-utils.h"
 
 #define STATE_TILE_WIDTH 64
@@ -607,12 +608,85 @@ create_sw_based_rfx_progressive_encode_session (GrdRdpRenderContext  *render_con
 }
 
 static gboolean
+try_create_vaapi_sw_encode_session (GrdRdpRenderContext *render_context,
+                                    GrdRdpSurface       *rdp_surface)
+{
+  GrdRdpSurfaceRenderer *surface_renderer =
+    grd_rdp_surface_get_surface_renderer (rdp_surface);
+  uint32_t source_width = grd_rdp_surface_get_width (rdp_surface);
+  uint32_t source_height = grd_rdp_surface_get_height (rdp_surface);
+  uint32_t refresh_rate =
+    grd_rdp_surface_renderer_get_refresh_rate (surface_renderer);
+  g_autoptr (GError) error = NULL;
+  g_autoptr (GrdEncodeSession) encode_session = NULL;
+  g_autoptr (GrdRdpViewCreatorVaapi) view_creator_vaapi = NULL;
+  g_autoptr (GList) image_views = NULL;
+  uint32_t target_width = 0;
+  uint32_t target_height = 0;
+  GList *l;
+
+  if (grd_rdp_gfx_surface_disallows_hwaccel_sessions (render_context->gfx_surface))
+    return FALSE;
+
+  encode_session =
+    grd_hwaccel_vaapi_create_encode_session (render_context->hwaccel_vaapi,
+                                             source_width, source_height,
+                                             refresh_rate, &error);
+  if (!encode_session)
+    {
+      g_message ("[HWAccel.VAAPI] Failed to create MemFd encode session: %s",
+                 error->message);
+      return FALSE;
+    }
+
+  grd_encode_session_get_surface_size (encode_session,
+                                       &target_width, &target_height);
+
+  view_creator_vaapi =
+    grd_rdp_view_creator_vaapi_new (render_context->hwaccel_vaapi,
+                                    target_width, target_height,
+                                    source_width, source_height,
+                                    &error);
+  if (!view_creator_vaapi)
+    {
+      g_message ("[HWAccel.VAAPI] Failed to create VPP view creator: %s",
+                 error->message);
+      return FALSE;
+    }
+
+  render_context->codec = GRD_RDP_CODEC_AVC420;
+  render_context->encode_session = g_steal_pointer (&encode_session);
+  render_context->view_creator =
+    GRD_RDP_VIEW_CREATOR (g_steal_pointer (&view_creator_vaapi));
+
+  image_views = grd_encode_session_get_image_views (render_context->encode_session);
+  for (l = image_views; l; l = l->next)
+    g_hash_table_add (render_context->image_views, l->data);
+
+  g_message ("[HWAccel.VAAPI] Created VAAPI VPP AVC420 encode session "
+             "(%ux%u -> %ux%u @%uHz)",
+             source_width, source_height, target_width, target_height,
+             refresh_rate);
+
+  return TRUE;
+}
+
+static gboolean
 create_sw_based_encode_session (GrdRdpRenderContext     *render_context,
                                 GrdRdpGraphicsPipeline  *graphics_pipeline,
                                 GrdRdpSurface           *rdp_surface,
                                 GrdRdpSwEncoderCa       *encoder_ca,
                                 GError                 **error)
 {
+  gboolean have_avc444 = FALSE;
+  gboolean have_avc420 = FALSE;
+
+  grd_rdp_graphics_pipeline_get_capabilities (graphics_pipeline,
+                                              &have_avc444, &have_avc420);
+  if ((have_avc420 || have_avc444) && render_context->hwaccel_vaapi &&
+      try_create_vaapi_sw_encode_session (render_context, rdp_surface))
+    return TRUE;
+
   return create_sw_based_rfx_progressive_encode_session (render_context,
                                                          rdp_surface,
                                                          encoder_ca,
