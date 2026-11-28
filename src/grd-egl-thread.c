@@ -379,14 +379,46 @@ initialize_egl_context (GrdEglThread  *egl_thread,
 
   g_clear_error (error);
 
-  egl_display = eglGetPlatformDisplayEXT (egl_platform, NULL, NULL);
-  if (egl_display == EGL_NO_DISPLAY)
+  if (egl_platform == EGL_PLATFORM_DEVICE_EXT)
     {
-      int code = egl_platform == EGL_PLATFORM_DEVICE_EXT ? G_IO_ERROR_NOT_SUPPORTED
-                                                         : G_IO_ERROR_FAILED;
-      g_set_error (error, G_IO_ERROR, code,
-                   "Failed to get EGL display");
-      return FALSE;
+      EGLint num_devices = 0;
+
+      if (!eglQueryDevicesEXT (0, NULL, &num_devices) || num_devices == 0)
+        {
+          g_set_error (error, G_IO_ERROR, G_IO_ERROR_NOT_SUPPORTED,
+                       "No EGL devices found");
+          return FALSE;
+        }
+
+      EGLDeviceEXT *devices = g_new0 (EGLDeviceEXT, num_devices);
+      if (!eglQueryDevicesEXT (num_devices, devices, &num_devices))
+        {
+          g_free (devices);
+          g_set_error (error, G_IO_ERROR, G_IO_ERROR_FAILED,
+                       "Failed to enumerate EGL devices");
+          return FALSE;
+        }
+
+      for (EGLint i = 0; i < num_devices && egl_display == EGL_NO_DISPLAY; i++)
+        egl_display = eglGetPlatformDisplayEXT (egl_platform, devices[i], NULL);
+      g_free (devices);
+
+      if (egl_display == EGL_NO_DISPLAY)
+        {
+          g_set_error (error, G_IO_ERROR, G_IO_ERROR_NOT_SUPPORTED,
+                       "Failed to get EGL display for any EGL device");
+          return FALSE;
+        }
+    }
+  else
+    {
+      egl_display = eglGetPlatformDisplayEXT (egl_platform, NULL, NULL);
+      if (egl_display == EGL_NO_DISPLAY)
+        {
+          g_set_error (error, G_IO_ERROR, G_IO_ERROR_FAILED,
+                       "Failed to get EGL display");
+          return FALSE;
+        }
     }
 
   if (!eglInitialize (egl_display, &major, &minor))
